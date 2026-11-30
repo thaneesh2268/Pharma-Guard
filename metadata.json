@@ -1,0 +1,6 @@
+{
+  "name": "Pharma-Guard",
+  "description": "Calm, accessible AI-powered medicine label scanner that extracts pack details and flags potential warning signs.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
