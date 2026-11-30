@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -146,6 +146,7 @@ function parseGeminiError(err: unknown): { status: number; message: string } {
 
   if (
     msg === 'MISSING_API_KEY' ||
+    statusNum === 401 ||
     statusNum === 403 ||
     msg.includes('API_KEY_INVALID') ||
     msg.includes('PERMISSION_DENIED') ||
@@ -162,10 +163,127 @@ function parseGeminiError(err: unknown): { status: number; message: string } {
       message: 'Too many requests right now. Please wait a moment and try again.',
     };
   }
+  if (
+    statusNum === 503 ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('overloaded')
+  ) {
+    return {
+      status: 503,
+      message: 'The AI service is temporarily busy. Please try again in a few seconds.',
+    };
+  }
+  if (
+    msg === 'AI_TIMEOUT' ||
+    msg.includes('fetch failed') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ENOTFOUND')
+  ) {
+    return {
+      status: 504,
+      message: 'Could not reach the AI service right now. Please try again.',
+    };
+  }
+  if (err instanceof SyntaxError) {
+    return {
+      status: 502,
+      message: 'The AI returned an incomplete response. Please try again.',
+    };
+  }
   return {
     status: 502,
     message: 'Could not complete the request right now. Please try again.',
   };
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const statusNum = typeof (err as any)?.status === 'number' ? (err as any).status : 0;
+  const msg = err instanceof Error ? err.message : String(err);
+  return statusNum === 429 || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429');
+}
+
+function isTransientAiError(err: unknown): boolean {
+  const statusNum = typeof (err as any)?.status === 'number' ? (err as any).status : 0;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    statusNum === 503 ||
+    statusNum === 500 ||
+    statusNum === 502 ||
+    statusNum === 504 ||
+    msg === 'AI_TIMEOUT' ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('overloaded') ||
+    msg.includes('fetch failed') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('Empty response from AI')
+  );
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms = 22_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('AI_TIMEOUT')), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function callWithRetry<T>(fn: () => Promise<T>, retries = 1): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (retries > 0 && isTransientAiError(err)) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return callWithRetry(fn, retries - 1);
+    }
+    throw err;
+  }
+}
+
+async function generateWithFastFallback(
+  ai: GoogleGenAI,
+  params: {
+    contents: any;
+    config?: Record<string, any>;
+    timeoutMs?: number;
+  }
+) {
+  const { contents, config = {}, timeoutMs = 22_000 } = params;
+  try {
+    return await withTimeout(
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents,
+        config: {
+          ...config,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      }),
+      timeoutMs
+    );
+  } catch (err) {
+    if (!isTransientAiError(err) && !isRateLimitError(err)) {
+      throw err;
+    }
+    console.warn('[Pharma-Guard] Falling back to gemini-3.1-flash-lite after transient error:', err instanceof Error ? err.message : err);
+    return await withTimeout(
+      ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents,
+        config: {
+          ...config,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        },
+      }),
+      timeoutMs
+    );
+  }
 }
 
 const LOOKUP_RESPONSE_SCHEMA = {
@@ -208,7 +326,7 @@ const LOOKUP_RESPONSE_SCHEMA = {
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '12mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -320,7 +438,7 @@ async function startServer() {
     try {
       const { imageBase64, mimeType, language } = req.body ?? {};
 
-      if (typeof imageBase64 !== 'string' || imageBase64.length < 100 || imageBase64.length > 11_000_000) {
+      if (typeof imageBase64 !== 'string' || imageBase64.length < 100 || imageBase64.length > 14_500_000) {
         res.status(400).json({ error: 'Please provide a valid medicine photo under 8 MB.' });
         return;
       }
@@ -360,8 +478,8 @@ async function startServer() {
         `Write "reasons" (2 to 4 short, plain-language sentences), "nextStep" (1 clear sentence on what to do next), "unclearReason" (empty string "" if clear), and "medicineInfo" (usedFor, howToTake, sideEffects, precautions, whenToSeeDoctor, storage in simple everyday words) ALL in ${targetLangName}.`,
       ].join('\n');
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithFastFallback(ai, {
+        timeoutMs: 28_000,
         contents: {
           parts: [
             {
@@ -578,8 +696,7 @@ async function startServer() {
           .filter(Boolean)
           .join('\n');
 
-      const firstResponse = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const firstResponse = await generateWithFastFallback(ai, {
         contents: buildLookupPrompt(),
         config: {
           systemInstruction:
@@ -594,8 +711,8 @@ async function startServer() {
       // If not recognized on first pass, verify with Google Search grounding for regional or newly released brands
       if (!parsed.recognized) {
         try {
-          const searchRes = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+          const searchRes = await generateWithFastFallback(ai, {
+            timeoutMs: 18_000,
             contents: `Is "${tabletNameRaw}" a real pharmaceutical tablet, capsule, or medicine brand or generic drug? If yes, list its exact brand name, generic salt composition, strength, manufacturer, primary medical uses, common side effects, precautions, and how it is normally taken.`,
             config: {
               tools: [{ googleSearch: {} }],
@@ -604,8 +721,7 @@ async function startServer() {
 
           const groundedText = (searchRes.text ?? '').trim();
           if (groundedText && groundedText.length > 40) {
-            const secondResponse = await ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
+            const secondResponse = await generateWithFastFallback(ai, {
               contents: buildLookupPrompt(groundedText),
               config: {
                 systemInstruction:
@@ -677,8 +793,7 @@ async function startServer() {
         '- advice: 1 calm sentence reminding the user to confirm with a doctor or licensed pharmacist.',
       ].join('\n');
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithFastFallback(ai, {
         contents: prompt,
         config: {
           responseMimeType: 'application/json',
@@ -746,8 +861,7 @@ async function startServer() {
           unrecognizedReason: String(lookupResult.unrecognizedReason ?? ''),
         };
 
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+        const response = await generateWithFastFallback(ai, {
           contents: `Translate the following medicine information fields accurately into simple, natural ${targetLangName}. Keep brand/chemical names readable.\n\n${JSON.stringify(payload)}`,
           config: {
             responseMimeType: 'application/json',
@@ -824,8 +938,7 @@ async function startServer() {
           : { usedFor: '', howToTake: '', sideEffects: '', precautions: '', whenToSeeDoctor: '', storage: '' },
       };
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithFastFallback(ai, {
         contents: `Translate the following medicine check text fields accurately into simple, natural ${targetLangName}. Keep medicine brand names recognizable and keep safety advice accurate.\n\n${JSON.stringify(payloadToTranslate)}`,
         config: {
           responseMimeType: 'application/json',
@@ -908,30 +1021,35 @@ async function startServer() {
             : `${pacePrefix}Calm, clear, reassuring medical guide`;
 
       const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
+      const response = await callWithRetry(() =>
+        withTimeout(
+          ai.models.generateContent({
+            model: 'gemini-3.8-flash-lite-tts',
+            contents: [
               {
-                text: clippedText,
-                speechMetadata: {
-                  style: styleHint,
-                },
+                role: 'user',
+                parts: [
+                  {
+                    text: clippedText,
+                    speechMetadata: {
+                      style: styleHint,
+                    },
+                  },
+                ],
               },
             ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: 'Kore' },
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: 'Kore' },
+                },
+              },
             },
-          },
-        },
-      });
+          }),
+          15_000
+        )
+      );
 
       const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (!base64Audio) {
@@ -946,6 +1064,30 @@ async function startServer() {
     }
   });
 
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      res.status(413).json({ error: 'This photo is too large. Please choose a smaller image under 8 MB.' });
+      return;
+    }
+    if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      res.status(400).json({ error: 'Invalid request data. Please try again.' });
+      return;
+    }
+    if (req.path.startsWith('/api/')) {
+      res.status(500).json({ error: 'Could not complete the request right now. Please try again.' });
+      return;
+    }
+    next(err);
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -956,7 +1098,7 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }

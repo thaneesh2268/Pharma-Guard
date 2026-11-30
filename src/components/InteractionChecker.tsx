@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, Pill, ShieldAlert } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
+import { readJsonResponse } from '../lib/safeFetchJson';
 import type { InteractionResult, Language } from '../types';
 
 interface InteractionCheckerProps {
@@ -29,11 +30,8 @@ export function InteractionChecker({ medicineName, language, t }: InteractionChe
           language: targetLang,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || t.errorGeneric);
-      }
-      setInteraction(data as InteractionResult);
+      const data = await readJsonResponse<InteractionResult>(res, t.errorGeneric);
+      setInteraction(data);
       setLastLang(targetLang);
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : t.errorGeneric);

@@ -27,6 +27,7 @@ import { CameraModal } from './components/CameraModal';
 import { ResultCard } from './components/ResultCard';
 import { TabletLookupCard } from './components/TabletLookupCard';
 import { TRANSLATIONS } from './i18n';
+import { readJsonResponse, readOptionalJson } from './lib/safeFetchJson';
 import type {
   AnalysisResult,
   DailyMedicineItem,
@@ -292,7 +293,7 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
     fetch('/api/reports')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => readOptionalJson<{ weeklyCount?: number }>(res))
       .then((data) => {
         if (mounted && data && typeof data.weeklyCount === 'number') {
           setWeeklyReportsCount(data.weeklyCount);
@@ -303,7 +304,7 @@ export default function App() {
       });
 
     fetch('/api/daily-medicines')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => readOptionalJson<{ items?: DailyMedicineItem[] }>(res))
       .then((data) => {
         if (mounted && data && Array.isArray(data.items) && data.items.length > 0) {
           setDailyMedicines(data.items);
@@ -340,8 +341,8 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ result, targetLanguage: newLang }),
         });
-        if (res.ok) {
-          const translated: AnalysisResult = await res.json();
+        const translated = await readOptionalJson<AnalysisResult>(res);
+        if (translated) {
           setResult(translated);
           if (activeScanId) {
             setHistory((prev) => {
@@ -366,8 +367,8 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ lookupResult, targetLanguage: newLang }),
         });
-        if (res.ok) {
-          const translated: TabletLookupResult = await res.json();
+        const translated = await readOptionalJson<TabletLookupResult>(res);
+        if (translated) {
           setLookupResult(translated);
           if (activeScanId) {
             setHistory((prev) => {
@@ -461,12 +462,7 @@ export default function App() {
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error || t.errorGeneric);
-      }
-
-      const analysisResult = data as AnalysisResult;
+      const analysisResult = await readJsonResponse<AnalysisResult>(response, t.errorGeneric);
       const newId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const historyItem: ScanHistoryItem = {
         id: newId,
@@ -514,12 +510,7 @@ export default function App() {
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error || t.errorGeneric);
-      }
-
-      const lookupData = data as TabletLookupResult;
+      const lookupData = await readJsonResponse<TabletLookupResult>(response, t.errorGeneric);
       const newId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const historyItem: ScanHistoryItem = {
         id: newId,
@@ -631,7 +622,7 @@ export default function App() {
         slot,
       }),
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => readOptionalJson<{ item?: DailyMedicineItem }>(res))
       .then((data) => {
         if (data && data.item) {
           setDailyMedicines((prev) => {
@@ -718,9 +709,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: speechText, language, slow: true }),
       });
-      if (!res.ok) throw new Error('TTS failed');
-      const data = await res.json();
-      if (!data.audioBase64) throw new Error('No audio');
+      const data = await readOptionalJson<{ audioBase64?: string; mimeType?: string }>(res);
+      if (!data?.audioBase64) throw new Error('No audio');
 
       const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
       dailyAudioRef.current = audio;
@@ -760,11 +750,7 @@ export default function App() {
         }),
       });
 
-      if (!res.ok) {
-        throw new Error(t.errorGeneric);
-      }
-
-      const data = await res.json();
+      const data = await readJsonResponse<{ weeklyCount?: number }>(res, t.errorGeneric);
       if (typeof data.weeklyCount === 'number') {
         setWeeklyReportsCount(data.weeklyCount);
       }
@@ -801,7 +787,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ lookupResult: item.lookupResult, targetLanguage: language }),
         })
-          .then((res) => (res.ok ? res.json() : null))
+          .then((res) => readOptionalJson<TabletLookupResult>(res))
           .then((translated) => {
             if (translated) setLookupResult(translated);
           })
@@ -828,7 +814,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ result: item.result, targetLanguage: language }),
         })
-          .then((res) => (res.ok ? res.json() : null))
+          .then((res) => readOptionalJson<AnalysisResult>(res))
           .then((translated) => {
             if (translated) setResult(translated);
           })

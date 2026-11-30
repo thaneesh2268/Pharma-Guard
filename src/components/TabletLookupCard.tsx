@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { TranslationStrings } from '../i18n';
+import { readOptionalJson } from '../lib/safeFetchJson';
 import type { DailyTimeSlot, Language, TabletLookupResult } from '../types';
 import { InteractionChecker } from './InteractionChecker';
 
@@ -108,13 +109,8 @@ export function TabletLookupCard({
         body: JSON.stringify({ text: speechText, language, slow: seniorMode }),
       });
 
-      if (!response.ok) {
-        fallbackBrowserSpeak(speechText);
-        return;
-      }
-
-      const data = await response.json();
-      if (!data.audioBase64) {
+      const data = await readOptionalJson<{ audioBase64?: string; mimeType?: string }>(response);
+      if (!data?.audioBase64) {
         fallbackBrowserSpeak(speechText);
         return;
       }
