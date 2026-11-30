@@ -234,13 +234,14 @@ async function withTimeout<T>(promise: Promise<T>, ms = 22_000): Promise<T> {
   }
 }
 
-async function callWithRetry<T>(fn: () => Promise<T>, retries = 1): Promise<T> {
+async function callWithRetry<T>(fn: () => Promise<T>, retries = 2, attempt = 0): Promise<T> {
   try {
     return await fn();
   } catch (err) {
     if (retries > 0 && isTransientAiError(err)) {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      return callWithRetry(fn, retries - 1);
+      const delayMs = 450 * (attempt + 1);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return callWithRetry(fn, retries - 1, attempt + 1);
     }
     throw err;
   }
@@ -254,7 +255,7 @@ async function generateWithFastFallback(
     timeoutMs?: number;
   }
 ) {
-  const { contents, config = {}, timeoutMs = 22_000 } = params;
+  const { contents, config = {}, timeoutMs = 12_000 } = params;
   try {
     return await withTimeout(
       ai.models.generateContent({
@@ -271,17 +272,22 @@ async function generateWithFastFallback(
     if (!isTransientAiError(err) && !isRateLimitError(err)) {
       throw err;
     }
-    console.warn('[Pharma-Guard] Falling back to gemini-3.1-flash-lite after transient error:', err instanceof Error ? err.message : err);
-    return await withTimeout(
-      ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
-        contents,
-        config: {
-          ...config,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        },
-      }),
-      timeoutMs
+    console.warn('[Pharma-Guard] Falling back to gemini-3.1-flash-lite after error:', err instanceof Error ? err.message : err);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return await callWithRetry(
+      () =>
+        withTimeout(
+          ai.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents,
+            config: {
+              ...config,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            },
+          }),
+          15_000
+        ),
+      2
     );
   }
 }

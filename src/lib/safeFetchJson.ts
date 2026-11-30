@@ -3,13 +3,19 @@ export async function readJsonResponse<T = any>(
   fallbackError: string
 ): Promise<T> {
   const rawText = await response.text();
-  if (!rawText || !rawText.trim()) {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) {
     throw new Error(fallbackError);
+  }
+  if (trimmed.startsWith('<!') || trimmed.toLowerCase().startsWith('<html')) {
+    throw new Error(
+      'Backend API not found on this host. Please run the Node server (npm start) or use the AI Studio app URL.'
+    );
   }
 
   let parsed: any;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = JSON.parse(trimmed);
   } catch {
     throw new Error(fallbackError);
   }
